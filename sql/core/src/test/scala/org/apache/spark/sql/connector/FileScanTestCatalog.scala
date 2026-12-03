@@ -35,7 +35,7 @@ import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, Bound
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Column, Identifier, MetadataColumn, SupportsMetadataColumns, SupportsRead, Table, TableCapability, TableCatalog, TableChange}
 import org.apache.spark.sql.connector.expressions.{Expressions, LiteralValue, NamedReference, Transform}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.{FileBatch, FileScan, FileSet, FilterableFileSet, Scan, ScanBuilder, Statistics, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, SupportsReportStatistics}
+import org.apache.spark.sql.connector.read.{FileBatch, FileScan, FileSet, FilterableFileSet, Scan, ScanBuilder, Statistics, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, SupportsReportStatistics, SupportsRuntimeV2Filtering}
 import org.apache.spark.sql.execution.datasources.{FileFormat, FileIndex, FileStatusWithMetadata, PartitionDirectory, PartitionedFile}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.functions.{col, count, lit, max, min}
@@ -141,6 +141,8 @@ case class FileScanTestSnapshot(
  *                       set for all data files.
  * @param pushIdFilters whether the scan builder accepts the predicates `id > v` as fully pushed.
  *                      The scan enforces them with the row filter of each file set.
+ * @param runtimeFilterColumns if not empty, the scan implements [[SupportsRuntimeV2Filtering]]
+ *                             and reports these columns as its filter attributes.
  */
 case class FileScanTestTableOptions(
     pushPartitionFilters: Boolean = true,
@@ -148,7 +150,8 @@ case class FileScanTestTableOptions(
     extraMetadataColumn: Boolean = false,
     keepPartitionColumns: Boolean = true,
     fileSetPerFile: Boolean = false,
-    pushIdFilters: Boolean = false)
+    pushIdFilters: Boolean = false,
+    runtimeFilterColumns: Seq[String] = Nil)
 
 /** A test table: its schema, its partition columns, its flags, and its snapshots. */
 class FileScanTestTableState(
@@ -164,6 +167,7 @@ class FileScanTestTableState(
   def keepPartitionColumns: Boolean = options.keepPartitionColumns
   def fileSetPerFile: Boolean = options.fileSetPerFile
   def pushIdFilters: Boolean = options.pushIdFilters
+  def runtimeFilterColumns: Seq[String] = options.runtimeFilterColumns
 
   @volatile var snapshots: Vector[FileScanTestSnapshot] =
     Vector(FileScanTestSnapshot(0, Nil, Map.empty))
@@ -189,6 +193,9 @@ object FileScanTestCatalog {
   private val tables = new ConcurrentHashMap[String, FileScanTestTableState]()
   private val fileCounter = new AtomicLong()
 
+  /** The number of calls of [[SupportsRuntimeV2Filtering.filter]], for tests. */
+  val runtimeFilterCalls = new AtomicLong()
+
   /** The calls of [[FileIndex.listFiles]], for tests. */
   val listFilesCalls: mutable.Buffer[(String, Seq[Expression], Seq[Expression])] =
     mutable.ArrayBuffer.empty[(String, Seq[Expression], Seq[Expression])]
@@ -210,6 +217,7 @@ object FileScanTestCatalog {
 
   def reset(): Unit = {
     tables.clear()
+    runtimeFilterCalls.set(0)
     listFilesCalls.synchronized(listFilesCalls.clear())
   }
 
@@ -404,8 +412,13 @@ class FileScanTestScanBuilder(table: FileScanTestTable, options: Map[String, Str
     val missing = (kept ++ rowFilterColumns).filterNot { f =>
       requiredSchema.exists(_.name.equalsIgnoreCase(f.name))
     }
-    new FileScanTestScan(table, StructType(requiredSchema ++ missing), options, pushed.nonEmpty,
-      idLowerBounds)
+    val readSchema = StructType(requiredSchema ++ missing)
+    if (table.state.runtimeFilterColumns.isEmpty) {
+      new FileScanTestScan(table, readSchema, options, pushed.nonEmpty, idLowerBounds)
+    } else {
+      new FileScanTestRuntimeFilteringScan(table, readSchema, options, pushed.nonEmpty,
+        idLowerBounds)
+    }
   }
 }
 
@@ -478,6 +491,27 @@ class FileScanTestScan(
         java.util.OptionalLong.of(
           math.max(0L, files.map(_.numRows).sum - deleted - snapshot.deletedIds.size))
     }
+  }
+}
+
+/**
+ * A file scan that reports runtime filter attributes. Spark must not call [[filter]] on a file
+ * scan; the calls are counted for the tests.
+ */
+class FileScanTestRuntimeFilteringScan(
+    table: FileScanTestTable,
+    readSchema: StructType,
+    options: Map[String, String],
+    hasPushedPredicates: Boolean,
+    idLowerBounds: Seq[Long])
+  extends FileScanTestScan(table, readSchema, options, hasPushedPredicates, idLowerBounds)
+  with SupportsRuntimeV2Filtering {
+
+  override def filterAttributes(): Array[NamedReference] =
+    table.state.runtimeFilterColumns.map(c => Expressions.column(c): NamedReference).toArray
+
+  override def filter(predicates: Array[Predicate]): Unit = {
+    FileScanTestCatalog.runtimeFilterCalls.incrementAndGet()
   }
 }
 

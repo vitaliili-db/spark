@@ -88,6 +88,9 @@ public interface SupportsRuntimeV2Filtering extends Scan {
    * those calls as well.
    * <p>
    * Note that Spark will call {@link Scan#toBatch()} again after filtering the scan at runtime.
+   * <p>
+   * Spark does not call this method on a {@code FileScan}: the file-source scan applies the
+   * dynamic partition pruning filters to the partitions that the file index lists.
    *
    * @param predicates data source V2 predicates used to filter the scan at runtime
    */

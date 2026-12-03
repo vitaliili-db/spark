@@ -20,7 +20,7 @@ package org.apache.spark.sql.connector
 import java.sql.{Date, Timestamp}
 
 import org.apache.spark.sql.{DataFrame, Row}
-import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BoundReference, Predicate}
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BoundReference, DynamicPruning, DynamicPruningExpression, DynamicPruningSubquery, Expression, Literal, PlanExpression, Predicate}
 import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.connector.read.FileScan
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
@@ -363,6 +363,114 @@ class FileScanContractSuite extends FileScanQueryTest {
       }
       FileScanTestCatalog.reset()
     }
+  }
+
+  // Runtime filters.
+
+  /**
+   * Runs a join of the partitioned fact table `fs.t` with the dimension table `dim`, with a
+   * selective filter on `dim`, with dynamic partition pruning on and off.
+   */
+  private def checkRuntimePartitionPruning(
+      expectPruning: Boolean,
+      fileSetPerFile: Boolean = false,
+      runtimeFilterColumns: Seq[String] = Seq("p"),
+      partitionColumn: String = "p",
+      joinColumn: String = "p",
+      broadcast: Boolean = true): Unit = {
+    // Without a broadcast to reuse, Spark plans the dynamic pruning filter as a placeholder that
+    // is always true.
+    val threshold = if (broadcast) "10485760" else "-1"
+    createTable("t", testData(0, 30), partitionColumns = Seq(partitionColumn),
+      fileSetPerFile = fileSetPerFile, runtimeFilterColumns = runtimeFilterColumns)
+    withTable("dim") {
+      spark.range(3).selectExpr("CAST(id AS INT) AS k", "CONCAT('v', CAST(id AS STRING)) AS v")
+        .write.format("parquet").saveAsTable("dim")
+      val query = s"SELECT t.id, t.s, d.v FROM fs.t t JOIN dim d ON t.$joinColumn = d.k " +
+        "WHERE d.v = 'v1'"
+      val expected = testData(0, 30).where(s"$joinColumn = 1").selectExpr("id", "s", "'v1' AS v")
+      Seq("true", "false").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> threshold,
+            SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "false") {
+          checkAnswer(sql(query), expected)
+        }
+        FileScanTestCatalog.listFilesCalls.synchronized(FileScanTestCatalog.listFilesCalls.clear())
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> threshold,
+            SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+            SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+            SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "true") {
+          val df = sql(query)
+          // The optimizer inserts a dynamic pruning filter for each filter attribute of the join.
+          val inserted = df.queryExecution.optimizedPlan.exists(_.expressions.exists(
+            _.exists(_.isInstanceOf[DynamicPruningSubquery])))
+          assert(inserted === runtimeFilterColumns.nonEmpty, s"AQE $aqe")
+          checkAnswer(df, expected)
+          val scans = fileSourceScans(df)
+            .filter(_.relation.location.isInstanceOf[FileScanTestFileIndex])
+          assert(scans.nonEmpty)
+          if (!broadcast) {
+            // The filter is planned as a placeholder that is always true.
+            assert(scans.forall(_.partitionFilters.contains(
+              DynamicPruningExpression(Literal.TrueLiteral))), s"AQE $aqe")
+          }
+          scans.foreach { scan =>
+            val dynamic = scan.partitionFilters.exists {
+              case DynamicPruningExpression(Literal.TrueLiteral) => false
+              case _: DynamicPruningExpression => true
+              case _ => false
+            }
+            assert(dynamic === expectPruning, s"AQE $aqe: ${scan.partitionFilters}")
+          }
+          // The scan evaluates the runtime filter on the listed partitions; the index does not
+          // receive it.
+          // A placeholder that is always true can reach the index.
+          def isRuntimeFilter(e: Expression): Boolean = e.exists {
+            case DynamicPruningExpression(Literal.TrueLiteral) => false
+            case _: DynamicPruning | _: PlanExpression[_] => true
+            case _ => false
+          }
+          FileScanTestCatalog.listFilesCalls.synchronized {
+            assert(FileScanTestCatalog.listFilesCalls.nonEmpty, s"AQE $aqe")
+            assert(!FileScanTestCatalog.listFilesCalls.exists(c =>
+              c._2.exists(isRuntimeFilter) || c._3.exists(isRuntimeFilter)), s"AQE $aqe")
+          }
+          // A dynamic pruning filter that the file relation cannot use is removed, not evaluated.
+          assert(!collectWithSubqueries(df.queryExecution.executedPlan) {
+            case f: org.apache.spark.sql.execution.FilterExec => f.condition
+          }.exists(_.exists(_.isInstanceOf[DynamicPruning])), s"AQE $aqe")
+          val partitionsRead = scans.map(_.metrics("numPartitions").value).sum
+          assert(partitionsRead === (if (expectPruning) 1 else 3), s"AQE $aqe")
+        }
+      }
+      assert(FileScanTestCatalog.runtimeFilterCalls.get() === 0)
+    }
+  }
+
+  test("a runtime partition filter prunes the partitions of a file scan") {
+    checkRuntimePartitionPruning(expectPruning = true)
+  }
+
+  test("a runtime partition filter over more than one file set") {
+    checkRuntimePartitionPruning(expectPruning = true, fileSetPerFile = true)
+  }
+
+  test("a scan without runtime filter attributes gets no runtime filter") {
+    checkRuntimePartitionPruning(expectPruning = false, runtimeFilterColumns = Nil)
+  }
+
+  test("a runtime filter on a data column is not given to the file relation") {
+    checkRuntimePartitionPruning(expectPruning = false, runtimeFilterColumns = Seq("id"),
+      joinColumn = "id")
+  }
+
+  test("without a broadcast to reuse, the runtime filter is a placeholder") {
+    checkRuntimePartitionPruning(expectPruning = false, broadcast = false)
+  }
+
+  test("runtime partition pruning with a partition column whose name differs in case") {
+    checkRuntimePartitionPruning(expectPruning = true, partitionColumn = "P")
   }
 
   // Statistics.
