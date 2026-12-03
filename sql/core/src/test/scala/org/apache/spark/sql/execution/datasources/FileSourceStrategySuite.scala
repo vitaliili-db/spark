@@ -32,9 +32,10 @@ import org.apache.spark.sql.{execution, DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.expressions.{Expression, ExpressionSet, StringRegexExpression}
+import org.apache.spark.sql.catalyst.planning.ScanOperation
 import org.apache.spark.sql.catalyst.util
 import org.apache.spark.sql.classic.Dataset
-import org.apache.spark.sql.execution.{DataSourceScanExec, FileSourceScanExec, SparkPlan}
+import org.apache.spark.sql.execution.{DataSourceScanExec, FileSourceScanExec, FilterExec, SparkPlan}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -658,6 +659,53 @@ class FileSourceStrategySuite extends SharedSparkSession {
       withSQLConf(SQLConf.FILES_MAX_PARTITION_NUM.key -> "200000") {
         val partitions = FilePartition.getFilePartitions(spark, files, maxPartitionBytes)
         assert(partitions.size === defaultPartitions.size)
+      }
+    }
+  }
+
+  test("planFileScan plans the same scan as the strategy for a file relation") {
+    withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
+      withTable("t") {
+        spark.range(10)
+          .selectExpr("id", "id % 2 AS p", "named_struct('a', id, 'b', id) AS s")
+          .write.partitionBy("p").format("parquet").saveAsTable("t")
+        // A deterministic filter that prunes partitions and files, and a non-deterministic
+        // filter that stays above them.
+        val df = spark.table("t")
+          .where("p = 1 AND id > 2")
+          .where("rand(0) > 0.1")
+          .select("id", "s.a", "_metadata.file_name")
+        val optimized = df.queryExecution.optimizedPlan
+        Seq(false, true).foreach { singleTask =>
+          val relation = optimized.collectFirst { case l: LogicalRelation => l }.get
+          relation.setTagValue(MarkSingleTaskExecution.markTag, singleTask)
+          val planned = optimized match {
+            case ScanOperation(projects, stayUpFilters, filters,
+                l @ LogicalRelationWithTable(fsRelation: HadoopFsRelation, table)) =>
+              FileSourceStrategy.planFileScan(fsRelation, l.output, l.stream,
+                table.map(_.identifier), projects, stayUpFilters, filters,
+                markedForSingleTaskExecution = singleTask)
+            case other => fail(s"Unexpected plan: $other")
+          }
+          val expected = FileSourceStrategy(optimized).head
+          // The metadata columns get new expression ids in each call, so compare canonical plans.
+          assert(planned.sameResult(expected))
+          // Canonical plans do not compare these values.
+          def scan(plan: SparkPlan): FileSourceScanExec =
+            plan.collect { case f: FileSourceScanExec => f }.head
+          val (actualScan, expectedScan) = (scan(planned), scan(expected))
+          assert(actualScan.tableIdentifier.map(_.table) === Some("t"))
+          assert(actualScan.tableIdentifier === expectedScan.tableIdentifier)
+          assert(actualScan.stream === expectedScan.stream)
+          assert(actualScan.markedForSingleTaskExecution === singleTask)
+          assert(expectedScan.markedForSingleTaskExecution === singleTask)
+          assert(actualScan.supportsColumnar === expectedScan.supportsColumnar)
+          assert(
+            actualScan.partitionFilters.map(_.sql) === expectedScan.partitionFilters.map(_.sql))
+          assert(actualScan.dataFilters.map(_.sql) === expectedScan.dataFilters.map(_.sql))
+          assert(actualScan.output.map(_.name) === expectedScan.output.map(_.name))
+          assert(planned.collect { case f: FilterExec => f.condition }.exists(!_.deterministic))
+        }
       }
     }
   }
