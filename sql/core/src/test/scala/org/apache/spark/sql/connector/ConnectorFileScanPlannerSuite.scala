@@ -22,12 +22,13 @@ import java.util
 import org.apache.spark.SparkException
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Expression, PredicateHelper}
+import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, EqualTo, Expression, GreaterThan, In, InSet, Literal, Not, PredicateHelper}
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, Expressions, NullOrdering, SortDirection, SortOrder}
 import org.apache.spark.sql.connector.read.{FileBatch, FileScan, FileSet, LocalScan, Scan, ScanBuilder, SupportsReportOrdering, SupportsReportPartitioning}
 import org.apache.spark.sql.connector.read.partitioning.{KeyGroupedPartitioning, Partitioning}
-import org.apache.spark.sql.execution.{FilterExec, LocalTableScanExec}
+import org.apache.spark.sql.execution.{FilterExec, LocalTableScanExec, UnionExec}
 import org.apache.spark.sql.execution.datasources.{FileFormat, FileIndex}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.internal.SQLConf
@@ -243,8 +244,16 @@ class ConnectorFileScanPlannerSuite extends FileScanQueryTest with PredicateHelp
         "the format of file set 0 is null"),
       (withSet(s => FileScanTestNullableFileSet(s.index, s.format, null)),
         "the options of file set 0 are null"),
-      (base => new FileScanTestStubScan(base, () => Array(base.fileSet, base.fileSet)),
-        "it returns 2 file sets, and only one file set is supported"),
+      (withSet(s => FileScanTestFilterableFileSet(s.index, s.format, s.options, null)),
+        "the row filter of file set 0 is null"),
+      (withSet(s => FileScanTestFilterableFileSet(s.index, s.format, s.options,
+        EqualTo(UnresolvedAttribute("nope"), Literal(1L)))),
+        "the row filter of file set 0 references the column nope"),
+      (withSet(s => FileScanTestFilterableFileSet(s.index, s.format, s.options,
+        Add(UnresolvedAttribute("id"), Literal(1L)))),
+        "the row filter of file set 0 is not a resolved boolean expression"),
+      (base => new FileScanTestStubScan(base, () => Array(base.fileSet, null)),
+        "file set 1 is null"),
       (withSet(s => s.copy(index = s.index.copy(partitionSchema =
         s.index.partitionSchema.add("q", IntegerType)))),
         "the partition column q is not a column of the table"),
@@ -298,6 +307,121 @@ class ConnectorFileScanPlannerSuite extends FileScanQueryTest with PredicateHelp
     assert(e.getCondition === "INTERNAL_ERROR")
     assert(e.getMessage.contains("the metadata column _row_id is not supported"), e.getMessage)
     checkAnswer(spark.table("fs.t").select("id"), spark.range(10).toDF())
+  }
+
+  test("more than one file set is planned as a union of file relations") {
+    createTable("t", testData(0, 6), partitionColumns = Seq("p"), fileSetPerFile = true)
+    FileScanTestCatalog.append(spark, "t", testData(6, 12))
+    val df = spark.table("fs.t")
+    val plan = df.queryExecution.executedPlan
+    assert(collectWithSubqueries(plan) { case u: UnionExec => u }.length === 1)
+    assert(fileSourceScans(plan).length === 6)
+    checkAnswer(df, testData(0, 12))
+    checkAnswer(spark.table("fs.t").selectExpr("id + 1 AS x", "s").where("p = 1"),
+      testData(0, 12).where("p = 1").selectExpr("id + 1 AS x", "s"))
+  }
+
+  test("over a union, deterministic filters go to each branch and others stay above") {
+    createTable("t", testData(0, 6), partitionColumns = Seq("p"), fileSetPerFile = true)
+    FileScanTestCatalog.append(spark, "t", testData(6, 12))
+    val df = spark.table("fs.t")
+      .where("p = 1 AND id > 3")
+      .where("monotonically_increasing_id() >= 0")
+    val plan = df.queryExecution.executedPlan
+    val scans = fileSourceScans(plan)
+    assert(scans.nonEmpty)
+    scans.foreach { scan =>
+      assert(scan.partitionFilters.nonEmpty &&
+        scan.partitionFilters.forall(_.references.map(_.name).toSet == Set("p")))
+      assert(scan.dataFilters.nonEmpty &&
+        scan.dataFilters.forall(_.references.map(_.name).toSet == Set("id")))
+    }
+    val union = collectWithSubqueries(plan) { case u: UnionExec => u }.head
+    assert(union.collect { case f: FilterExec if !f.condition.deterministic => f }.isEmpty)
+    assert(collectWithSubqueries(plan) {
+      case f: FilterExec if !f.condition.deterministic => f
+    }.length === 1)
+    checkAnswer(df, testData(0, 12).where("p = 1 AND id > 3"))
+  }
+
+  test("over a union, a deterministic filter after a non-deterministic one stays above") {
+    createTable("t", testData(0, 6), partitionColumns = Seq("p"), fileSetPerFile = true,
+      pushPartitionFilters = false)
+    FileScanTestCatalog.append(spark, "t", testData(6, 12))
+    val df = spark.table("fs.t").where("monotonically_increasing_id() >= 0").where("p = 1")
+    val plan = df.queryExecution.executedPlan
+    assert(fileSourceScans(plan).forall(_.partitionFilters.isEmpty))
+    val union = collectWithSubqueries(plan) { case u: UnionExec => u }.head
+    assert(union.collect { case f: FilterExec => f }.isEmpty)
+    checkAnswer(df, testData(0, 12).where("p = 1"))
+  }
+
+  test("the row filter of a file set selects its rows") {
+    createTable("t", testData(0, 10), partitionColumns = Seq("p"))
+    FileScanTestCatalog.deleteIds("t", Set(2L, 5L))
+    val df = spark.table("fs.t").select("s")
+    // The row filter column stays in the read schema although the query does not read it.
+    val scan = fileSourceScans(df).head
+    assert(scan.requiredSchema.fieldNames.contains("id"))
+    checkAnswer(df, testData(0, 10).where("id NOT IN (2, 5)").select("s"))
+    // The row filter NOT (id IN (2, 5)) is evaluated above the scan.
+    assert(collectWithSubqueries(df.queryExecution.executedPlan) {
+      case f: FilterExec => splitConjunctivePredicates(f.condition)
+    }.flatten.exists {
+      case Not(In(a: AttributeReference, values)) => a.name == "id" && values.length == 2
+      case Not(InSet(a: AttributeReference, values)) => a.name == "id" && values.size == 2
+      case _ => false
+    })
+  }
+
+  test("the _metadata column over a union") {
+    createTable("t", testData(0, 6), fileSetPerFile = true)
+    FileScanTestCatalog.append(spark, "t", testData(6, 12))
+    val df = spark.table("fs.t").select("id", "_metadata.file_name", "_metadata.row_index")
+    assert(collectWithSubqueries(df.queryExecution.executedPlan) { case u: UnionExec => u }
+      .length === 1)
+    assert(fileSourceScans(df).length === 2)
+    val rows = df.collect()
+    assert(rows.length === 12)
+    assert(rows.map(_.getString(1)).distinct.length === 2)
+    assert(rows.map(_.getLong(2)).sorted.toSeq === (0L until 6L).flatMap(i => Seq(i, i)))
+    // Each file has the rows of one append, in the order of id.
+    rows.groupBy(_.getString(1)).values.foreach { fileRows =>
+      val ids = fileRows.map(_.getLong(0)).sorted.toSeq
+      assert(ids === (ids.head until ids.head + 6))
+      assert(fileRows.forall(r => r.getLong(2) === r.getLong(0) - ids.head))
+    }
+  }
+
+  test("the names of a row filter resolve with the resolver of the session") {
+    createTable("t", testData(0, 12), partitionColumns = Seq("p"))
+    FileScanStubCatalog.scanFactory = base => new FileScanTestStubScan(base, () => {
+      val set = base.fileSet
+      Array(FileScanTestFilterableFileSet(set.index, set.format, set.options,
+        GreaterThan(UnresolvedAttribute("ID"), Literal(5L))))
+    })
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkAnswer(spark.table("fsstub.t"), testData(6, 12))
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      val e = intercept[SparkException] {
+        spark.table("fsstub.t").queryExecution.executedPlan
+      }
+      assert(e.getMessage.contains("references the column ID"), e.getMessage)
+    }
+  }
+
+  test("a row filter on partition columns is a partition filter of the file set") {
+    createTable("t", testData(0, 12), partitionColumns = Seq("p"))
+    FileScanStubCatalog.scanFactory = base => new FileScanTestStubScan(base, () => {
+      val set = base.fileSet
+      Array(FileScanTestFilterableFileSet(set.index, set.format, set.options,
+        Not(EqualTo(UnresolvedAttribute("p"), Literal(1)))))
+    })
+    val df = spark.table("fsstub.t")
+    val scan = fileSourceScans(df).head
+    assert(scan.partitionFilters.exists(_.references.map(_.name).toSet == Set("p")))
+    checkAnswer(df, testData(0, 12).where("p != 1"))
   }
 
   test("the scan relation keeps the statistics of the scan") {

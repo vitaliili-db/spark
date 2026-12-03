@@ -27,8 +27,8 @@ import org.apache.spark.annotation.Unstable;
  *
  * <p>Unlike a plain {@link Batch}, this interface does not plan Spark input partitions or reader
  * factories, and Spark never calls these methods. Instead, it returns file sets that Spark plans
- * with its file-source code. Each file set becomes one file relation. In this version, Spark
- * supports at most one file set for each scan, and fails the query for more.
+ * with its file-source code. Each file set becomes one file relation, and the result of the scan
+ * is the union of the rows of its file sets. The rows of different file sets must be disjoint.
  *
  * @since 4.5.0
  */

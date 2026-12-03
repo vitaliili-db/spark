@@ -23,15 +23,16 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeMap, AttributeReference, AttributeSet, BloomFilterMightContain, DynamicPruning, Expression, ExpressionSet, FileSourceMetadataAttribute, MetadataAttribute, MetadataAttributeWithLogicalName, NamedExpression, PredicateHelper}
+import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSeq, AttributeSet, BloomFilterMightContain, DynamicPruning, Expression, ExpressionSet, FileSourceMetadataAttribute, MetadataAttribute, MetadataAttributeWithLogicalName, NamedExpression, PredicateHelper}
 import org.apache.spark.sql.catalyst.optimizer.PerPartitionRuntimeFilterSubquery
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.classic.SparkSession
-import org.apache.spark.sql.connector.read.{FileScan => ConnectorFileScan, FileSet, SupportsReportOrdering, SupportsReportPartitioning}
+import org.apache.spark.sql.connector.read.{FileScan => ConnectorFileScan, FileSet, FilterableFileSet, SupportsReportOrdering, SupportsReportPartitioning}
 import org.apache.spark.sql.connector.read.partitioning.KeyGroupedPartitioning
-import org.apache.spark.sql.execution.{LocalTableScanExec, SparkPlan}
+import org.apache.spark.sql.execution.{FilterExec, LocalTableScanExec, ProjectExec, SparkPlan, UnionExec}
 import org.apache.spark.sql.execution.datasources.{FileFormat, FileSourceStrategy, HadoopFsRelation}
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{BooleanType, StructType}
 
 /**
  * Plans a file scan (`org.apache.spark.sql.connector.read.FileScan`) with the file-source
@@ -44,8 +45,15 @@ import org.apache.spark.sql.types.StructType
  *
  * The planner checks the values that it can check: no null value, no reported ordering or
  * key-grouped partitioning, only the standard `_metadata` metadata column with fields that the
- * format of each file set provides, and partition columns that resolve to columns of the
- * table.
+ * format of each file set provides, partition columns that resolve to columns of the table, and
+ * a row filter that resolves to a boolean predicate over the scan output.
+ *
+ * The result of the scan is the union of the rows of its file sets: zero file sets give an empty
+ * result, one file set is planned as one file relation with the filters and the projection above
+ * the scan, and more file sets are planned as a union of file relations. The deterministic
+ * filters above the scan that come before the first non-deterministic filter are planned in each
+ * branch of the union, so that each file relation can prune with them. The filters from the first
+ * non-deterministic filter on are evaluated once, above the union.
  */
 object ConnectorFileScanPlanner extends PredicateHelper {
 
@@ -96,13 +104,57 @@ object ConnectorFileScanPlanner extends PredicateHelper {
         // As over a union: the filters from the first non-deterministic filter on are evaluated
         // after the scan, and do not prune.
         val (scanFilters, laterFilters) = filters.span(_.deterministic)
-        planFileSet(session, projects,
-          withoutOptionalFilters(laterFilters ++ stayUpFilters, relation), scanFilters,
-          relation, scan, fileSet, tableIdentifier)
+        planFileSet(session, relation.output, projects,
+          withoutOptionalFilters(laterFilters ++ stayUpFilters, relation), scanFilters, relation,
+          scan, fileSet, 0, tableIdentifier)
       case _ =>
-        throw invalidScan(scan, s"it returns ${fileSets.length} file sets, and only one file " +
-          "set is supported")
+        planUnion(session, projects, stayUpFilters, filters, relation, scan, fileSets,
+          tableIdentifier)
     }
+  }
+
+  /**
+   * Plans more than one file set as a union. Each branch reads the scan output with new
+   * attributes. The deterministic filters before the first non-deterministic filter go into each
+   * branch, rewritten to its attributes. The other filters, the stay-up filters, and the
+   * projection go above the union.
+   */
+  private def planUnion(
+      session: SparkSession,
+      projects: Seq[NamedExpression],
+      stayUpFilters: Seq[Expression],
+      filters: Seq[Expression],
+      relation: DataSourceV2ScanRelation,
+      scan: ConnectorFileScan,
+      fileSets: Array[FileSet],
+      tableIdentifier: Option[TableIdentifier]): SparkPlan = {
+    val output = relation.output
+    // The filters before the first non-deterministic filter go into each branch, so that the
+    // filters keep their order of evaluation.
+    val (deterministicFilters, unionFilters) = filters.span(_.deterministic)
+    val branches = fileSets.toSeq.zipWithIndex.map { case (fileSet, i) =>
+      val branchOutput = output.map(_.newInstance())
+      val rewrite = AttributeMap(output.zip(branchOutput))
+      def rewritten(e: Expression): Expression = e.transform {
+        case a: Attribute => rewrite.getOrElse(a, a)
+      }
+      val branchRelation = relation.copy(
+        output = branchOutput,
+        pushedFilters = relation.pushedFilters.map(rewritten))
+      planFileSet(session, branchOutput, branchOutput, Nil, deterministicFilters.map(rewritten),
+        branchRelation, scan, fileSet, i, tableIdentifier)
+    }
+    // The union output has the attributes of the first branch. Map them back to the scan output.
+    val union = UnionExec(branches)
+    val unionOutput = union.output.zip(output).map { case (u, o) =>
+      Alias(u, o.name)(exprId = o.exprId, explicitMetadata = Some(o.metadata))
+    }
+    val aboveUnion = withoutOptionalFilters(unionFilters ++ stayUpFilters, relation)
+    val withFilters = aboveUnion.foldLeft[SparkPlan](
+        ProjectExec(unionOutput, union)) { (plan, condition) =>
+      FilterExec(condition, plan)
+    }
+    ProjectExec(projects, withFilters)
   }
 
   /** Calls the scan to get its file sets, and checks that no value is null. */
@@ -128,23 +180,33 @@ object ConnectorFileScanPlanner extends PredicateHelper {
       if (fileSet.options() == null) {
         throw invalidScan(scan, s"the options of file set $i are null")
       }
+      fileSet match {
+        case f: FilterableFileSet if f.rowFilter() == null =>
+          throw invalidScan(scan, s"the row filter of file set $i is null")
+        case _ =>
+      }
     }
     fileSets
   }
 
-  /** Plans one file set as the complete scan. */
+  /**
+   * Plans one file set as a file relation whose output is `output`, the output of `relation`.
+   * The filters of the file relation are `filters`, the row filter of the set, and the fully
+   * pushed filters of `relation` that reference only the partition columns of the set.
+   */
   private def planFileSet(
       session: SparkSession,
+      output: Seq[AttributeReference],
       projects: Seq[NamedExpression],
       stayUpFilters: Seq[Expression],
       filters: Seq[Expression],
       relation: DataSourceV2ScanRelation,
       scan: ConnectorFileScan,
       fileSet: FileSet,
+      fileSetIndex: Int,
       tableIdentifier: Option[TableIdentifier]): SparkPlan = {
     val index = fileSet.index()
     val format = fileSet.format()
-    val output = relation.output
     checkMetadataFields(scan, output, format)
 
     val resolver = session.sessionState.conf.resolver
@@ -152,7 +214,8 @@ object ConnectorFileScanPlanner extends PredicateHelper {
     val columns = output.filter(isColumn)
     val partitionSchema = index.partitionSchema
     if (partitionSchema == null) {
-      throw invalidScan(scan, "the partition schema of the index of file set 0 is null")
+      throw invalidScan(scan,
+        s"the partition schema of the index of file set $fileSetIndex is null")
     }
     // A partition column that the read schema does not contain is taken from the table: the
     // query does not read it, so column pruning removed it. The file relation reads it from the
@@ -191,6 +254,16 @@ object ConnectorFileScanPlanner extends PredicateHelper {
       fileFormat = format,
       options = fileSet.options().asScala.toMap)(session)
 
+    val rowFilter = fileSet match {
+      case f: FilterableFileSet =>
+        val resolved = resolveRowFilter(session, scan, f.rowFilter(), output, fileSetIndex)
+        splitConjunctivePredicates(resolved)
+      case _ => Nil
+    }
+
+    // The row filter comes first in the condition of the file relation: the file-source planning
+    // keeps the order of the filters, and a conjunction evaluates its left side first. Whole-stage
+    // code generation can evaluate null checks of columns earlier.
     FileSourceStrategy.planFileScan(
       fsRelation,
       (output ++ prunedDataColumns ++ prunedPartitionColumns).map(a => renamed.getOrElse(a, a)),
@@ -198,7 +271,7 @@ object ConnectorFileScanPlanner extends PredicateHelper {
       tableIdentifier,
       projects,
       stayUpFilters,
-      branchFilters(filters, relation, partitionSet),
+      rowFilter ++ branchFilters(filters, relation, partitionSet),
       markedForSingleTaskExecution = false)
   }
 
@@ -229,6 +302,38 @@ object ConnectorFileScanPlanner extends PredicateHelper {
         .filterNot(isOptionalRuntimeFilter(_, relation))
         .reduceOption(And)
     }
+  }
+
+  /**
+   * Resolves each column reference of a row filter by name against `output`, and checks that the
+   * result is a resolved boolean expression over `output`.
+   */
+  private def resolveRowFilter(
+      session: SparkSession,
+      scan: ConnectorFileScan,
+      rowFilter: Expression,
+      output: Seq[AttributeReference],
+      fileSetIndex: Int): Expression = {
+    val resolver = session.sessionState.conf.resolver
+    val attributes = AttributeSeq.fromNormalOutput(output)
+    def unresolvable(name: String): Throwable = invalidScan(scan, s"the row filter of file set " +
+      s"$fileSetIndex references the column $name, which is not a column of the read schema")
+    def resolve(nameParts: Seq[String], name: String): Expression =
+      attributes.resolve(nameParts, resolver).map(trimAlias).getOrElse(throw unresolvable(name))
+    val resolved = rowFilter.transformUp {
+      case u: UnresolvedAttribute => resolve(u.nameParts, u.name)
+      case a: AttributeReference => resolve(a.name :: Nil, a.name)
+    }
+    if (!resolved.resolved || resolved.dataType != BooleanType) {
+      throw invalidScan(scan, s"the row filter of file set $fileSetIndex is not a resolved " +
+        s"boolean expression: ${rowFilter.sql}")
+    }
+    resolved
+  }
+
+  private def trimAlias(e: NamedExpression): Expression = e match {
+    case Alias(child, _) => child
+    case other => other
   }
 
   /**
