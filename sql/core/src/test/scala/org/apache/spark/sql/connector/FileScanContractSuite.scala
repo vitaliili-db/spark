@@ -205,6 +205,37 @@ class FileScanContractSuite extends FileScanQueryTest {
     assert(references.contains("s") && !references.contains("p"))
   }
 
+  // More than one file set.
+
+  test("each row is read once over more than one file set") {
+    createTable("t", testData(0, 10), partitionColumns = Seq("p"), fileSetPerFile = true)
+    FileScanTestCatalog.append(spark, "t", testData(10, 20))
+    FileScanTestCatalog.deleteIds("t", Set(3L, 13L))
+    val expected = testData(0, 20).where("id NOT IN (3, 13)")
+    checkAnswer(spark.table("fs.t"), expected)
+    checkAnswer(spark.table("fs.t").groupBy("id").count().where("count != 1"), Nil)
+    checkAnswer(spark.table("fs.t").where("p = 2 AND id > 4"), expected.where("p = 2 AND id > 4"))
+    checkAnswer(spark.table("fs.t").selectExpr("count(*)"), Row(18L))
+  }
+
+  // The placement of a non-deterministic filter above the union is checked in
+  // ConnectorFileScanPlannerSuite.
+
+  test("a fully pushed data predicate is enforced by the file sets") {
+    // The builder accepts id > v as fully pushed, and enforces it with the row filter of each
+    // file set.
+    createTable("t", testData(0, 20), partitionColumns = Seq("p"), fileSetPerFile = true,
+      pushIdFilters = true)
+    val df = spark.table("fs.t").where("id > 12").select("s")
+    // The optimized plan has no filter above the scan: the builder pushed the predicate.
+    assert(df.queryExecution.optimizedPlan.collect {
+      case f: org.apache.spark.sql.catalyst.plans.logical.Filter => f
+    }.isEmpty)
+    checkAnswer(df, testData(0, 20).where("id > 12").select("s"))
+    checkAnswer(spark.table("fs.t").where("id > 12 AND p = 0"),
+      testData(0, 20).where("id > 12 AND p = 0"))
+  }
+
   // Partition schema.
 
   test("partition columns in a different order than the table schema") {
@@ -246,8 +277,7 @@ class FileScanContractSuite extends FileScanQueryTest {
       StructField("id", LongType), StructField("s", StringType), StructField("b", IntegerType)))
     val first = spark.range(0, 5).selectExpr("CAST(id AS INT) AS id", "CAST(id AS STRING) AS s")
     val state = new FileScanTestTableState("t", schema, Nil,
-      org.apache.spark.util.Utils.createTempDir(), pushPartitionFilters = true,
-      dataSkipping = true, extraMetadataColumn = false)
+      org.apache.spark.util.Utils.createTempDir(), FileScanTestTableOptions())
     FileScanTestCatalog.register(state)
     FileScanTestCatalog.append(spark, "t", first)
     FileScanTestCatalog.append(spark, "t",
@@ -309,6 +339,30 @@ class FileScanContractSuite extends FileScanQueryTest {
     // The row index of a remaining row does not change.
     checkAnswer(spark.table("fs.t").select("id", "_metadata.row_index"),
       remaining.selectExpr("id", "id AS row_index"))
+  }
+
+  test("deletes given as a row filter, with filters and with column pruning") {
+    createTable("t", testData(0, 10), partitionColumns = Seq("p"))
+    FileScanTestCatalog.deleteIds("t", Set(0L, 7L))
+    val remaining = testData(0, 10).where("id NOT IN (0, 7)")
+    checkAnswer(spark.table("fs.t"), remaining)
+    checkAnswer(spark.table("fs.t").where("p = 1"), remaining.where("p = 1"))
+    checkAnswer(spark.table("fs.t").select("s"), remaining.select("s"))
+    checkAnswer(spark.table("fs.t").selectExpr("count(*)"), Row(8L))
+  }
+
+  test("a filter of the query does not see the rows that a row filter removes") {
+    // With ANSI mode, 10 / (id - 2) fails on the deleted row id = 2.
+    Seq(false, true).foreach { perFile =>
+      createTable("t", testData(0, 10), fileSetPerFile = perFile)
+      FileScanTestCatalog.append(spark, "t", testData(10, 12))
+      FileScanTestCatalog.deleteIds("t", Set(2L))
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        checkAnswer(spark.table("fs.t").where("10 / (id - 2) > 0").select("id"),
+          testData(3, 12).select("id"))
+      }
+      FileScanTestCatalog.reset()
+    }
   }
 
   // Statistics.

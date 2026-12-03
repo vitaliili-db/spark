@@ -30,12 +30,12 @@ import org.apache.hadoop.fs.{FileStatus, Path}
 
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
-import org.apache.spark.sql.catalyst.analysis.NoSuchTableException
-import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BoundReference, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, LessThan, LessThanOrEqual, Literal, Predicate => CatalystPredicate, UnsafeProjection}
+import org.apache.spark.sql.catalyst.analysis.{NoSuchTableException, UnresolvedAttribute}
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BoundReference, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, In, LessThan, LessThanOrEqual, Literal, Not, Predicate => CatalystPredicate, UnsafeProjection}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Column, Identifier, MetadataColumn, SupportsMetadataColumns, SupportsRead, Table, TableCapability, TableCatalog, TableChange}
-import org.apache.spark.sql.connector.expressions.{Expressions, Transform}
+import org.apache.spark.sql.connector.expressions.{Expressions, LiteralValue, NamedReference, Transform}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.{FileBatch, FileScan, FileSet, Scan, ScanBuilder, Statistics, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, SupportsReportStatistics}
+import org.apache.spark.sql.connector.read.{FileBatch, FileScan, FileSet, FilterableFileSet, Scan, ScanBuilder, Statistics, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, SupportsReportStatistics}
 import org.apache.spark.sql.execution.datasources.{FileFormat, FileIndex, FileStatusWithMetadata, PartitionDirectory, PartitionedFile}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.functions.{col, count, lit, max, min}
@@ -118,14 +118,18 @@ case class FileScanTestDataFile(
   def path: String = status.getPath.toString
 }
 
-/** One state of a test table: its data files and its deleted rows (file path to row indexes). */
+/**
+ * One state of a test table: its data files, its deleted rows (file path to row indexes), and
+ * the values of `id` of its deleted rows (equality deletes).
+ */
 case class FileScanTestSnapshot(
     version: Long,
     files: Seq[FileScanTestDataFile],
-    deletes: Map[String, Set[Long]])
+    deletes: Map[String, Set[Long]],
+    deletedIds: Set[Long] = Set.empty)
 
 /**
- * A test table. The flags change the behavior of the connector for one test.
+ * The flags of a test table. They change the behavior of the connector for one test.
  *
  * @param pushPartitionFilters whether the scan builder accepts partition predicates as fully
  *                             pushed.
@@ -133,16 +137,33 @@ case class FileScanTestSnapshot(
  * @param extraMetadataColumn whether the table has a metadata column other than `_metadata`.
  * @param keepPartitionColumns whether the scan builder keeps the partition columns in the read
  *                             schema when Spark does not request them.
+ * @param fileSetPerFile whether the scan has one file set for each data file, instead of one file
+ *                       set for all data files.
+ * @param pushIdFilters whether the scan builder accepts the predicates `id > v` as fully pushed.
+ *                      The scan enforces them with the row filter of each file set.
  */
+case class FileScanTestTableOptions(
+    pushPartitionFilters: Boolean = true,
+    dataSkipping: Boolean = true,
+    extraMetadataColumn: Boolean = false,
+    keepPartitionColumns: Boolean = true,
+    fileSetPerFile: Boolean = false,
+    pushIdFilters: Boolean = false)
+
+/** A test table: its schema, its partition columns, its flags, and its snapshots. */
 class FileScanTestTableState(
     val name: String,
     val schema: StructType,
     val partitionColumns: Seq[String],
     val dir: File,
-    val pushPartitionFilters: Boolean,
-    val dataSkipping: Boolean,
-    val extraMetadataColumn: Boolean,
-    val keepPartitionColumns: Boolean = true) {
+    val options: FileScanTestTableOptions) {
+
+  def pushPartitionFilters: Boolean = options.pushPartitionFilters
+  def dataSkipping: Boolean = options.dataSkipping
+  def extraMetadataColumn: Boolean = options.extraMetadataColumn
+  def keepPartitionColumns: Boolean = options.keepPartitionColumns
+  def fileSetPerFile: Boolean = options.fileSetPerFile
+  def pushIdFilters: Boolean = options.pushIdFilters
 
   @volatile var snapshots: Vector[FileScanTestSnapshot] =
     Vector(FileScanTestSnapshot(0, Nil, Map.empty))
@@ -156,8 +177,9 @@ class FileScanTestTableState(
 
   def commit(
       files: Seq[FileScanTestDataFile],
-      deletes: Map[String, Set[Long]]): FileScanTestSnapshot = synchronized {
-    val snapshot = FileScanTestSnapshot(latest.version + 1, files, deletes)
+      deletes: Map[String, Set[Long]],
+      deletedIds: Set[Long] = latest.deletedIds): FileScanTestSnapshot = synchronized {
+    val snapshot = FileScanTestSnapshot(latest.version + 1, files, deletes, deletedIds)
     snapshots = snapshots :+ snapshot
     snapshot
   }
@@ -203,12 +225,8 @@ object FileScanTestCatalog {
       df: DataFrame,
       partitionColumns: Seq[String],
       dir: File,
-      pushPartitionFilters: Boolean = true,
-      dataSkipping: Boolean = true,
-      extraMetadataColumn: Boolean = false,
-      keepPartitionColumns: Boolean = true): FileScanTestTableState = {
-    val state = new FileScanTestTableState(name, df.schema, partitionColumns, dir,
-      pushPartitionFilters, dataSkipping, extraMetadataColumn, keepPartitionColumns)
+      options: FileScanTestTableOptions): FileScanTestTableState = {
+    val state = new FileScanTestTableState(name, df.schema, partitionColumns, dir, options)
     tables.put(name, state)
     append(spark, name, df)
     state
@@ -234,6 +252,15 @@ object FileScanTestCatalog {
     val deletes = state.latest.deletes
     val updated = deletes + (path -> (deletes.getOrElse(path, Set.empty[Long]) ++ rowIndexes))
     state.commit(state.latest.files, updated)
+  }
+
+  /**
+   * Commits a new snapshot in which the rows whose `id` is in `ids` are deleted. The scan gives
+   * these deletes to Spark as the row filter of each file set.
+   */
+  def deleteIds(name: String, ids: Set[Long]): FileScanTestSnapshot = {
+    val state = tables.get(name)
+    state.commit(state.latest.files, state.latest.deletes, state.latest.deletedIds ++ ids)
   }
 
   /**
@@ -330,19 +357,32 @@ class FileScanTestScanBuilder(table: FileScanTestTable, options: Map[String, Str
 
   private var requiredSchema: StructType = table.state.schema
   private var pushed: Array[Predicate] = Array.empty
+  private var idLowerBounds: Seq[Long] = Nil
 
   private def isPartitionColumn(name: String): Boolean =
     table.state.partitionColumns.exists(_.equalsIgnoreCase(name))
 
   override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
-    if (!table.state.pushPartitionFilters) return predicates
     val (accepted, rejected) = predicates.partition { p =>
-      p.references().nonEmpty && p.references().forall { r =>
+      val partitionOnly = p.references().nonEmpty && p.references().forall { r =>
         r.fieldNames().length == 1 && isPartitionColumn(r.fieldNames()(0))
       }
+      (table.state.pushPartitionFilters && partitionOnly) || idLowerBound(p).isDefined
     }
     pushed = accepted
+    idLowerBounds = accepted.flatMap(idLowerBound).toSeq
     rejected
+  }
+
+  /** The value `v` of a predicate `id > v` that the builder accepts. */
+  private def idLowerBound(p: Predicate): Option[Long] = {
+    if (!table.state.pushIdFilters || p.name() != ">") return None
+    p.children() match {
+      case Array(r: NamedReference, l: LiteralValue[_])
+          if r.fieldNames().sameElements(Seq("id")) && l.value != null =>
+        Some(l.value.asInstanceOf[Number].longValue())
+      case _ => None
+    }
   }
 
   override def pushedPredicates(): Array[Predicate] = pushed
@@ -354,11 +394,18 @@ class FileScanTestScanBuilder(table: FileScanTestTable, options: Map[String, Str
   override def build(): Scan = buildTestScan()
 
   def buildTestScan(): FileScanTestScan = {
+    // The column of the row filter is always read.
+    val rowFilterColumns = if (table.snapshot.deletedIds.nonEmpty || idLowerBounds.nonEmpty) {
+      Seq(table.state.schema("id"))
+    } else {
+      Nil
+    }
     val kept = if (table.state.keepPartitionColumns) table.state.partitionSchema.toSeq else Nil
-    val missing = kept.filterNot { f =>
+    val missing = (kept ++ rowFilterColumns).filterNot { f =>
       requiredSchema.exists(_.name.equalsIgnoreCase(f.name))
     }
-    new FileScanTestScan(table, StructType(requiredSchema ++ missing), options, pushed.nonEmpty)
+    new FileScanTestScan(table, StructType(requiredSchema ++ missing), options, pushed.nonEmpty,
+      idLowerBounds)
   }
 }
 
@@ -367,7 +414,8 @@ class FileScanTestScan(
     val table: FileScanTestTable,
     override val readSchema: StructType,
     options: Map[String, String],
-    hasPushedPredicates: Boolean = false)
+    hasPushedPredicates: Boolean = false,
+    idLowerBounds: Seq[Long] = Nil)
   extends FileScan with SupportsReportStatistics {
 
   private def snapshot = table.snapshot
@@ -377,15 +425,41 @@ class FileScanTestScan(
 
   override def toBatch: FileBatch = new FileBatch {
     override def planFileSets(): Array[FileSet] = {
-      Array(fileSet)
+      fileSets.toArray
     }
   }
 
+  /** The file sets of the scan: one for all files, or one for each file. */
+  def fileSets: Seq[FileSet] = if (table.state.fileSetPerFile) {
+    snapshot.files.map(f => fileSetOf(Seq(f)))
+  } else {
+    Seq(fileSetOf(snapshot.files))
+  }
+
+  /** The file set of all files, without row filters. Only the stub scans of the tests use it. */
   def fileSet: FileScanTestFileSet = FileScanTestFileSet(
     FileScanTestFileIndex(table.name(), snapshot.version, table.state.partitionSchema,
       snapshot.files, table.state.dataSkipping),
     new FileScanTestParquetFormat(snapshot.deletes),
     options.asJava)
+
+  private def fileSetOf(files: Seq[FileScanTestDataFile]): FileSet = {
+    val index = FileScanTestFileIndex(table.name(), snapshot.version, table.state.partitionSchema,
+      files, table.state.dataSkipping)
+    val format = new FileScanTestParquetFormat(snapshot.deletes)
+    val id = UnresolvedAttribute("id")
+    val deleted = if (snapshot.deletedIds.isEmpty) {
+      Nil
+    } else {
+      Seq(Not(In(id, snapshot.deletedIds.toSeq.sorted.map(Literal(_)))))
+    }
+    val pushed = idLowerBounds.map(v => GreaterThan(id, Literal(v)))
+    (deleted ++ pushed).reduceOption(And) match {
+      case None => FileScanTestFileSet(index, format, options.asJava)
+      case Some(rowFilter) =>
+        FileScanTestFilterableFileSet(index, format, options.asJava, rowFilter)
+    }
+  }
 
   /** The statistics of the whole table state, or unknown if the builder pushed a predicate. */
   override def estimateStatistics(): Statistics = {
@@ -401,7 +475,8 @@ class FileScanTestScan(
       override def sizeInBytes(): java.util.OptionalLong =
         java.util.OptionalLong.of(files.map(_.status.getLen).sum)
       override def numRows(): java.util.OptionalLong =
-        java.util.OptionalLong.of(files.map(_.numRows).sum - deleted)
+        java.util.OptionalLong.of(
+          math.max(0L, files.map(_.numRows).sum - deleted - snapshot.deletedIds.size))
     }
   }
 }
@@ -410,6 +485,12 @@ case class FileScanTestFileSet(
     index: FileScanTestFileIndex,
     format: FileFormat,
     options: util.Map[String, String]) extends FileSet
+
+case class FileScanTestFilterableFileSet(
+    index: FileScanTestFileIndex,
+    format: FileFormat,
+    options: util.Map[String, String],
+    rowFilter: Expression) extends FilterableFileSet
 
 /**
  * The file index of a test snapshot. It prunes partitions exactly and skips files with the

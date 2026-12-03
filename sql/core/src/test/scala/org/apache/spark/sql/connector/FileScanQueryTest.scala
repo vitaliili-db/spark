@@ -54,9 +54,12 @@ abstract class FileScanQueryTest
       pushPartitionFilters: Boolean = true,
       dataSkipping: Boolean = true,
       extraMetadataColumn: Boolean = false,
-      keepPartitionColumns: Boolean = true): FileScanTestTableState = {
+      keepPartitionColumns: Boolean = true,
+      fileSetPerFile: Boolean = false,
+      pushIdFilters: Boolean = false): FileScanTestTableState = {
     FileScanTestCatalog.createTable(spark, name, df, partitionColumns, Utils.createTempDir(),
-      pushPartitionFilters, dataSkipping, extraMetadataColumn, keepPartitionColumns)
+      FileScanTestTableOptions(pushPartitionFilters, dataSkipping, extraMetadataColumn,
+        keepPartitionColumns, fileSetPerFile, pushIdFilters))
   }
 
   /** The rows id, p = id % 3, and s = 's' || id, for id in [start, end). */
