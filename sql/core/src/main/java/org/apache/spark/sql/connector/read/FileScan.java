@@ -46,12 +46,13 @@ import org.apache.spark.annotation.Unstable;
  *     statistics of the scan say that they do not reflect the pushed predicates
  *     ({@link SupportsReportStatistics#reflectsFullyPushedDownFilters()}).</li>
  *   <li>Spark passes each deterministic predicate that references only the partition columns
- *     of a file set, fully pushed or not, to its index as a partition filter. For a partition
- *     filter, {@code FileIndex.listFiles} must return no file whose partition values fail the
- *     filter. Spark does not evaluate partition filters after the scan. A predicate that comes
- *     after a non-deterministic predicate in the filters of the query is evaluated after the
- *     scan instead, and does not prune. The column references of a partition filter have the
- *     names of the fields of the partition schema of the index.</li>
+ *     of a file set, fully pushed or not, to its index as a partition filter. A runtime filter
+ *     is the exception, see below. For a partition filter, {@code FileIndex.listFiles} must
+ *     return no file whose partition values fail the filter. Spark does not evaluate partition
+ *     filters after the scan. A predicate that comes after a non-deterministic predicate in the
+ *     filters of the query is evaluated after the scan instead, and does not prune. The column
+ *     references of a partition filter have the names of the fields of the partition schema of
+ *     the index.</li>
  *   <li>Spark evaluates each other predicate that the scan builder did not fully push after the
  *     scan, and can pass the deterministic ones to {@code FileIndex.listFiles} as data filters. For
  *     a data filter, {@code FileIndex.listFiles} may drop a file only if no row of the file that
@@ -74,7 +75,18 @@ import org.apache.spark.annotation.Unstable;
  * row-level operation, Spark does not report the operation metrics that it takes from a batch
  * scan, such as the number of deleted rows.
  *
- * <p>Spark does not use dynamic partition pruning filters for a file scan.
+ * <p>Runtime partition pruning: a file scan that wants it implements
+ * {@link SupportsRuntimeV2Filtering} and reports partition columns of its file sets in
+ * {@link SupportsRuntimeV2Filtering#filterAttributes()}. Spark plans each dynamic partition
+ * pruning filter that references only partition columns of a file set as a partition filter of
+ * its file relation. At execution, the file-source scan evaluates the filter on the partition
+ * values of the partition directories that the index listed, and reads only the selected
+ * partitions. The index does not receive the filter. If the filter can only reuse a broadcast
+ * and there is none to reuse, Spark replaces it with a placeholder that is always true, and the
+ * index can receive that placeholder. Spark removes the other dynamic pruning filters,
+ * because the join that a filter comes from also applies it. The read of a row-level operation
+ * gets no dynamic pruning filter. Spark does not call
+ * {@code SupportsRuntimeV2Filtering.filter} on a file scan.
  *
  * <p>Statistics that the scan reports with {@link SupportsReportStatistics} describe the whole
  * scan after pushdown.

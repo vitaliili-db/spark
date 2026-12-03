@@ -23,14 +23,16 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
-import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, EqualTo, Expression, GreaterThan, In, InSet, Literal, Not, PredicateHelper}
-import org.apache.spark.sql.connector.catalog.Table
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, DynamicPruning, DynamicPruningExpression, EqualTo, Expression, GreaterThan, In, InSet, Literal, Not, PredicateHelper}
+import org.apache.spark.sql.connector.catalog.{SupportsRowLevelOperations, Table}
 import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, Expressions, NullOrdering, SortDirection, SortOrder}
 import org.apache.spark.sql.connector.read.{FileBatch, FileScan, FileSet, LocalScan, Scan, ScanBuilder, SupportsReportOrdering, SupportsReportPartitioning}
 import org.apache.spark.sql.connector.read.partitioning.{KeyGroupedPartitioning, Partitioning}
-import org.apache.spark.sql.execution.{FilterExec, LocalTableScanExec, UnionExec}
+import org.apache.spark.sql.connector.write.{LogicalWriteInfo, RowLevelOperation, RowLevelOperationBuilder, RowLevelOperationInfo, RowLevelOperationTable, WriteBuilder}
+import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, LocalTableScanExec, UnionExec}
 import org.apache.spark.sql.execution.datasources.{FileFormat, FileIndex}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
+import org.apache.spark.sql.execution.datasources.v2.{ConnectorFileScanPlanner, DataSourceV2ScanRelation}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -433,6 +435,51 @@ class ConnectorFileScanPlannerSuite extends FileScanQueryTest with PredicateHelp
       assert(stats.rowCount === Some(BigInt(10)))
       assert(stats.sizeInBytes === BigInt(state.latest.files.map(_.status.getLen).sum))
     }
+  }
+
+  test("the read of a row-level operation keeps no dynamic pruning filter") {
+    // A table with a partition whose value is null.
+    val data = spark.range(9).selectExpr("id",
+      "CASE WHEN id % 3 = 0 THEN NULL ELSE CAST(id % 3 AS INT) END AS p")
+    createTable("t", data, partitionColumns = Seq("p"))
+    val relation = spark.table("fs.t").queryExecution.optimizedPlan.collectFirst {
+      case r: DataSourceV2ScanRelation => r
+    }.get
+    val scan = relation.scan.asInstanceOf[FileScan]
+    val p = relation.output.find(_.name == "p").get
+    // The group filter of a row-level operation has this shape; IN is not true for a null value.
+    val groupFilter = DynamicPruningExpression(In(p, Seq(Literal(1))))
+    def plannedScan(r: DataSourceV2ScanRelation): FileSourceScanExec = {
+      fileSourceScans(ConnectorFileScanPlanner.plan(spark, r.output, Nil, Seq(groupFilter), r,
+        scan, None)).head
+    }
+    // A join-derived filter on a plain read prunes partitions.
+    val plain = plannedScan(relation)
+    assert(plain.partitionFilters.exists(_.isInstanceOf[DynamicPruning]))
+    // The read of a row-level operation must read the null partition too.
+    val rowLevelTable = RowLevelOperationTable(
+      new FileScanTestTable(FileScanTestCatalog.table("t"), FileScanTestCatalog.table("t").latest)
+        with SupportsRowLevelOperations {
+        override def newRowLevelOperationBuilder(
+            info: RowLevelOperationInfo): RowLevelOperationBuilder = {
+          throw new UnsupportedOperationException("newRowLevelOperationBuilder")
+        }
+      },
+      new RowLevelOperation {
+        override def command(): RowLevelOperation.Command = RowLevelOperation.Command.DELETE
+        override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+          throw new UnsupportedOperationException("newScanBuilder")
+        }
+        override def newWriteBuilder(info: LogicalWriteInfo): WriteBuilder = {
+          throw new UnsupportedOperationException("newWriteBuilder")
+        }
+      })
+    val rowLevel = plannedScan(
+      relation.copy(relation = relation.relation.copy(table = rowLevelTable)))
+    assert(!rowLevel.partitionFilters.exists(_.exists(_.isInstanceOf[DynamicPruning])))
+    val listed = rowLevel.relation.location.listFiles(rowLevel.partitionFilters, Nil)
+    assert(listed.exists(_.values.isNullAt(0)))
+    assert(listed.length === 3)
   }
 }
 

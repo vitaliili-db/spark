@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.read.{FileScan => ConnectorFileScan, FileSet, FilterableFileSet, SupportsReportOrdering, SupportsReportPartitioning}
 import org.apache.spark.sql.connector.read.partitioning.KeyGroupedPartitioning
+import org.apache.spark.sql.connector.write.RowLevelOperationTable
 import org.apache.spark.sql.execution.{FilterExec, LocalTableScanExec, ProjectExec, SparkPlan, UnionExec}
 import org.apache.spark.sql.execution.datasources.{FileFormat, FileSourceStrategy, HadoopFsRelation}
 import org.apache.spark.sql.types.{BooleanType, StructType}
@@ -293,6 +294,13 @@ object ConnectorFileScanPlanner extends PredicateHelper {
     case _ => false
   }
 
+  /**
+   * Whether `relation` is the read of a row-level operation, which replaces groups or writes row
+   * changes.
+   */
+  private def isRowLevelOperationRead(relation: DataSourceV2ScanRelation): Boolean =
+    relation.relation.table.isInstanceOf[RowLevelOperationTable]
+
   /** Removes the optional runtime filters from each condition of `conditions`. */
   private def withoutOptionalFilters(
       conditions: Seq[Expression],
@@ -339,15 +347,27 @@ object ConnectorFileScanPlanner extends PredicateHelper {
   /**
    * The filters to plan the file relation with: the filters above the scan, and the fully pushed
    * filters that reference only partition columns. The file-source planning gives the second
-   * group to the index as partition filters, which the index applies exactly. The optional
-   * runtime filters (see `isOptionalRuntimeFilter`) are removed, here and from the stay-up
-   * filters.
+   * group to the index as partition filters, which the index applies exactly.
+   *
+   * A dynamic partition pruning filter that references only partition columns of the file set is
+   * kept as a partition filter of the file relation: at execution, the file-source scan evaluates
+   * it on the partition values of the listed partition directories. The read of a row-level
+   * operation keeps no dynamic pruning filter: the operation must read each row that it can copy
+   * unchanged, and its group filter is not true for a partition with a null value. The other
+   * optional runtime filters (see `isOptionalRuntimeFilter`) are removed, here and from the
+   * stay-up filters and the filters above a union, because a filter there cannot prune
+   * partitions.
    */
   private def branchFilters(
       filters: Seq[Expression],
       relation: DataSourceV2ScanRelation,
       partitionSet: AttributeSet): Seq[Expression] = {
-    val scanFilters = filters.filterNot(isOptionalRuntimeFilter(_, relation))
+    val scanFilters = filters.filter {
+      case d: DynamicPruning =>
+        !isRowLevelOperationRead(relation) && d.references.nonEmpty &&
+          d.references.subsetOf(partitionSet)
+      case f => !isOptionalRuntimeFilter(f, relation)
+    }
     val known = ExpressionSet(scanFilters)
     val pushedPartitionFilters = relation.pushedFilters.filter { f =>
       f.references.nonEmpty && f.references.subsetOf(partitionSet) && !known.contains(f)
