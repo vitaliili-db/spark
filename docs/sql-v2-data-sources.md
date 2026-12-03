@@ -385,6 +385,86 @@ does not check exceptions, so a reader written in Scala must catch it all the sa
 | `SupportsRuntimeV2Filtering` | Accepts additional filter values at execution time, used for dynamic partition pruning and to narrow [row-level DML](#row-level-operations) rewrites |
 | `SupportsStorageFilters` | Declares the columns its readers can evaluate a runtime bloom filter on, so they can skip reading the other columns of the rows it rejects. Off by default, see `spark.sql.sources.v2.storageFilterPushdown.enabled` |
 
+### File Scans
+
+A connector for a table format whose data files use a format that Spark can read, such as Parquet
+or ORC, can let Spark read the files with its file-source execution: the vectorized readers, file
+splitting and packing, the `_metadata` column, and the file-source metrics. The connector keeps
+the table logic, for example the table state, partition pruning, and deletes. Spark keeps the
+execution.
+
+To do this, the `Scan` implements
+[`FileScan`](api/java/org/apache/spark/sql/connector/read/FileScan.html). Its `toBatch()` returns a
+[`FileBatch`](api/java/org/apache/spark/sql/connector/read/FileBatch.html), whose
+`planFileSets()` returns the
+[`FileSet`](api/java/org/apache/spark/sql/connector/read/FileSet.html)s of the scan (an empty
+array gives an empty result). A file set gives:
+
+| Method | Description |
+|--------|-------------|
+| `index()` | A `FileIndex` that lists the files of the set and their partition values |
+| `format()` | A `FileFormat` that reads the files |
+| `options()` | The read options of the file relation |
+
+The scan stays a DSV2 scan in the logical plan. In physical planning, Spark plans each file set as
+a file relation, with the same code as a file-based table, and the union of the file sets is the
+result of the scan. Spark never plans a `FileScan` as a batch scan of input partitions: an invalid
+file set fails the query. If a scan also implements `V1Scan` or `LocalScan`, Spark uses that
+interface.
+
+`FileIndex` and `FileFormat` are internal types of Spark and can change in any release. The
+interfaces `FileScan`, `FileBatch`, `FileSet`, and `FilterableFileSet` are `@Unstable`. A connector
+that does not implement them sees no change, and Spark adds no fallback: the file-source path is
+the only plan of a file scan.
+
+The main rules for a connector (the Javadoc of the interfaces has the complete contract):
+
+- **Table state.** A file scan reads one fixed table state. `planFileSets()` and each call of
+  `FileIndex.listFiles` must answer from that state, and equal inputs must give equal answers.
+  Spark can call `planFileSets()` more than once.
+  Row-level deletes of the state must be applied exactly once, by the format or by a row filter.
+- **Partition filters.** Spark gives each deterministic predicate that references only partition
+  columns to the index as a partition filter and does not evaluate it again. `listFiles` must
+  return no file whose partition values fail it. The filters use the names of the partition schema
+  of the index. A predicate after a non-deterministic predicate is evaluated after the scan and
+  does not prune. Runtime filters are the exception, see below.
+- **Data filters.** `listFiles` can drop a file only if no row of the file that belongs to the scan
+  can match the data filters. Spark passes only deterministic data filters to `listFiles`, and
+  evaluates the data filters again after the scan.
+- **Pushed predicates.** The file sets must enforce each predicate that the scan builder reports
+  as fully pushed. Spark does not evaluate it again.
+- **More than one file set.** The rows of different file sets must be disjoint. A
+  [`FilterableFileSet`](api/java/org/apache/spark/sql/connector/read/FilterableFileSet.html) has a
+  row filter that selects its rows, for example to remove deleted rows. The row filter must be
+  deterministic, and the read schema must contain each column that it references. Spark fails the
+  query if the row filter does not resolve or is not a boolean expression. A conjunct of the row
+  filter on partition columns only is a partition filter, which the index must apply exactly.
+- **Schema.** Each file set must be readable as `readSchema()`. A column that a file can lack must
+  be nullable. The partition columns of each set must be columns of the table with the same type
+  (Spark does not check the type), in the order of the partition values, and the partition values
+  must equal the column values. A partition column that the query does not read is read from the
+  partition values only.
+- **Metadata columns.** The only supported metadata column is the standard `_metadata` column of
+  the file source. Its `MetadataColumn.metadataInJSON()` must set `__file_source_metadata_col` to
+  `true`, and each of its fields must be a metadata field of the format of each file set.
+- **Identity.** Spark compares indexes and formats with `equals` and `hashCode` to reuse exchanges
+  and subqueries, so two instances must be equal only if they produce the same rows.
+- **Options and statistics.** Spark copies `options()` when it plans the scan, and the options can
+  appear in plan descriptions, so they must not contain a secret. Statistics that the scan reports
+  describe the whole scan after pushdown.
+- **Runtime partition pruning.** A file scan that implements `SupportsRuntimeV2Filtering` and
+  reports partition columns in `filterAttributes()` gets dynamic partition pruning: the file-source
+  scan evaluates the runtime filter on the partition values of the listed partitions. The read of a
+  row-level operation gets no runtime partition filter. Spark does not call `filter()` on a file
+  scan.
+
+Spark fails the query if a file scan reports a non-empty ordering or a key-grouped partitioning.
+A scan builder that accepted an aggregate, join, top-N, sample, or offset pushdown, or a limit that
+it reports as fully pushed, must not return a file scan. Spark does not check this.
+
+`FileScan` is for batch reads. Streaming reads use the `MicroBatchStream` of the scan as before,
+and writes are not covered.
+
 ## Write Path
 
 The write path mirrors the read path with a builder pattern that separates logical configuration
